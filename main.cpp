@@ -1,6 +1,12 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fontconfig/fontconfig.h>
+#include <png.h>
+#include <vector>
+
+#include "LinuxIcon.h"
 #endif
 
 #include <algorithm>
@@ -22,6 +28,10 @@
 
 // Entry point of the application. On Windows this is the GUI subsystem build (the WIN32 target in CMakeLists.txt), so
 // startup failures are reported with a message box; on Linux they are written to stderr.
+
+#ifdef CTM_WAYLAND_TOPLEVEL_ICON
+extern "C" GLFWAPI void ctmSetWaylandIcon(GLFWwindow* window, const GLFWimage* image);
+#endif
 
 namespace {
 
@@ -59,6 +69,29 @@ float detectUiScale() {
     return x_scale > 1.0f ? std::min(x_scale, 3.0f) : 1.0f;
 }
 
+#ifndef _WIN32
+void setLinuxWindowIcon(GLFWwindow* window) {
+    const int platform = glfwGetPlatform();
+#ifndef CTM_WAYLAND_TOPLEVEL_ICON
+    if (platform != GLFW_PLATFORM_X11) return;
+#endif
+
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&image, kLinuxIcon, sizeof(kLinuxIcon))) return;
+    image.format = PNG_FORMAT_RGBA;
+    std::vector<unsigned char> pixels(PNG_IMAGE_SIZE(image));
+    if (png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr)) {
+        const GLFWimage icon{static_cast<int>(image.width), static_cast<int>(image.height), pixels.data()};
+        if (platform == GLFW_PLATFORM_X11) glfwSetWindowIcon(window, 1, &icon);
+#ifdef CTM_WAYLAND_TOPLEVEL_ICON
+        if (platform == GLFW_PLATFORM_WAYLAND) ctmSetWaylandIcon(window, &icon);
+#endif
+    }
+    png_image_free(&image);
+}
+#endif
+
 void loadFont(float ui_scale) {
     ImGuiIO& io = ImGui::GetIO();
 
@@ -76,26 +109,56 @@ void loadFont(float ui_scale) {
     config.OversampleH = 2;
     config.OversampleV = 1;
 
-    // Use the first installed UI font that has Cyrillic coverage; the built-in font is the last resort.
-    // The font is loaded at the scaled size, so it stays sharp on high-DPI displays.
-    const char* candidates[] = {
 #ifdef _WIN32
+    const char* candidates[] = {
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\tahoma.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-#else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-#endif
     };
     for (const char* path : candidates) {
-        // AddFontFromFileTTF asserts on a missing file in debug builds, so check first: the font list is per platform.
         if (!std::filesystem::exists(path)) continue;
-        if (io.Fonts->AddFontFromFileTTF(path, 16.0f * ui_scale, &config, ranges) != nullptr) return;
+        if (io.Fonts->AddFontFromFileTTF(path, 16.0f * ui_scale, &config, ranges)) return;
     }
-    io.Fonts->AddFontDefault();
+#else
+    // Match the system sans-serif font with the Cyrillic and punctuation used by the UI.
+    if (auto* pattern = FcNameParse(reinterpret_cast<const FcChar8*>("sans-serif:charset=0410 2013 2014"))) {
+        FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+        FcResult result{};
+        auto* match = FcFontMatch(nullptr, pattern, &result);
+        FcPatternDestroy(pattern);
+        if (match) {
+            FcChar8* file = nullptr;
+            FcPatternGetInteger(match, FC_INDEX, 0, &config.FontNo);
+            ImFont* font = nullptr;
+            if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
+                std::filesystem::is_regular_file(reinterpret_cast<const char*>(file))) {
+                font = io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(file), 16.0f * ui_scale, &config,
+                                                   ranges);
+            }
+            FcPatternDestroy(match);
+            if (font && io.Fonts->Build() && font->FindGlyphNoFallback(0x2014)) return;
+            io.Fonts->Clear();
+        }
+    }
+#endif
+    // The built-in font has no em dash. Add one to its atlas for systems without a usable UI font.
+    config.FontNo = 0;
+    config.SizePixels = 13.0f * ui_scale;
+    ImFont* font = io.Fonts->AddFontDefault(&config);
+    const int width = static_cast<int>(config.SizePixels);
+    const int thickness = std::max(1, static_cast<int>(ui_scale));
+    const int dash = io.Fonts->AddCustomRectFontGlyph(font, 0x2014, width, thickness, static_cast<float>(width),
+                                                     ImVec2(0.0f, config.SizePixels * 0.55f));
+    unsigned char* pixels = nullptr;
+    int atlas_width = 0;
+    int atlas_height = 0;
+    io.Fonts->GetTexDataAsAlpha8(&pixels, &atlas_width, &atlas_height);
+    const auto* rect = io.Fonts->GetCustomRectByIndex(dash);
+    if (!pixels || !rect->IsPacked()) return;
+    for (int y = 0; y < rect->Height; ++y) {
+        std::fill_n(pixels + (rect->Y + y) * atlas_width + rect->X, rect->Width, 255);
+    }
 }
 
 int runApplication() {
@@ -115,6 +178,11 @@ int runApplication() {
 
     const float ui_scale = detectUiScale();
 
+#ifndef _WIN32
+    glfwWindowHintString(GLFW_WAYLAND_APP_ID, "cooltaskmanager");
+    glfwWindowHintString(GLFW_X11_CLASS_NAME, "cooltaskmanager");
+    glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "cooltaskmanager");
+#endif
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 
@@ -144,6 +212,8 @@ int runApplication() {
     // window class back (GCLP_HICON / GCLP_HICONSM), i.e. IDI_APP = 32512 embedded from icon.ico by
     // CoolTaskManager.rc. Without this the taskbar, Alt-Tab and the title bar show the default application icon.
     glfwSetWindowIcon(window, 0, nullptr);
+#else
+    setLinuxWindowIcon(window);
 #endif
 
     // Init ImGui
@@ -180,6 +250,7 @@ int runApplication() {
     // One ImGui frame per swap; glfwSwapInterval(1) ties the loop to the display refresh rate.
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
+        mainWindow.pollTasks();
 
         // A minimized window has a zero-sized framebuffer and a zero DisplaySize. Building a frame from that produces
         // negative widget sizes (the hardware graphs and children would get a negative width/height), so wait until

@@ -6,6 +6,10 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include "ProcessIcons.h"
+#else
+#include "LinuxProcesses.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -13,40 +17,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "ProcessIcons.h"
+#include "ProcessInfo.h"
 #include "imgui.h"
 
 #include <GLFW/glfw3.h>
 
-// One row of the process table. The base fields come from PROCESSENTRY32W, everything else from per-process Win32
-// queries (QueryFullProcessImageNameW, GetProcessTimes, GetProcessMemoryInfo, ...), which may fail for protected
-// processes; such fields stay empty / zero and are shown as "-".
-struct ProcessInfo {
-    DWORD pid = 0;               // th32ProcessID
-    DWORD ppid = 0;              // th32ParentProcessID
-    DWORD threads = 0;           // cntThreads
-    DWORD session = 0;           // ProcessIdToSessionId
-    DWORD handles = 0;           // GetProcessHandleCount
-    DWORD priority = 0;          // GetPriorityClass
-    std::uint64_t creation = 0;  // process start time, FILETIME as 64-bit: used to detect PID reuse
-    std::uint64_t cpu_time = 0;  // kernel + user time in 100 ns units
-    double cpu_percent = 0.0;    // share of the whole machine, 0..100; only meaningful after a second refresh
-    bool has_cpu_percent = false;
-    std::size_t working_set = 0;
-    std::size_t private_bytes = 0;
-    std::size_t pagefile_bytes = 0;
-    std::string name;  // szExeFile, converted to UTF-8
-    std::string path;  // full image path
-    std::string user;  // DOMAIN\User owning the process token
-};
+#ifdef _WIN32
+static constexpr const char* kHandleColumn = "Handles";
+static constexpr const char* kPriorityColumn = "Priority";
+static constexpr const char* kTaskExample = "notepad.exe or cmd /c dir";
+#else
+static constexpr const char* kHandleColumn = "FDs";
+static constexpr const char* kPriorityColumn = "Nice";
+static constexpr const char* kTaskExample = "sleep 60";
+#endif
 
 // Sum of the live values over a process and all of its descendants, shown on group rows in the PPID tree.
 struct GroupTotals {
@@ -54,21 +48,32 @@ struct GroupTotals {
     bool has_cpu_percent = false;
     std::size_t working_set = 0;
     std::size_t threads = 0;
-    std::size_t handles = 0;
+    std::optional<std::size_t> handles;
     std::size_t processes = 0;
 };
 
-// Lists running processes via a Toolhelp32 snapshot. The list is refreshed by the Update button or once per second
+// Lists running processes on the current platform. The list is refreshed by the Update button or once per second
 // when automatic refresh is enabled.
 class ProcessTab {
 public:
     ProcessTab() { refresh(); }
 
     // Frees the icon textures. Must be called while the OpenGL context is still current (see main.cpp).
-    void releaseIcons() { icons_.release(); }
+    void releaseIcons() {
+#ifdef _WIN32
+        icons_.release();
+#endif
+    }
+
+    void pollTasks() {
+#ifndef _WIN32
+        LinuxProcesses::reapChildren(children_, status_);
+#endif
+    }
 
     void render() {
         if (ImGui::Button("Update")) {
+            status_.clear();
             refresh();
         }
 
@@ -88,11 +93,13 @@ public:
                                              : "Show processes as a parent/child tree built from PPID");
         }
 
-        if (!status_.empty()) {
+        const auto& message = snapshot_error_.empty() ? status_ : snapshot_error_;
+        if (!message.empty()) {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", status_.c_str());
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", message.c_str());
         }
 
+#ifdef _WIN32
         // Low integrity (a sandboxed or low-integrity launcher started the app) cannot drive Explorer, so the folder
         // button would silently fail: say so before the user clicks it and offer to restart with more rights.
         if (!integrity_checked_) {
@@ -117,6 +124,7 @@ public:
             }
         }
 
+#endif
         // Action buttons on the right edge of the toolbar.
         const ImGuiStyle& style = ImGui::GetStyle();
         const float end_width = ImGui::CalcTextSize("End task").x + style.FramePadding.x * 2.0f;
@@ -132,6 +140,9 @@ public:
         if (ImGui::Button("End task", ImVec2(end_width, 0.0f))) {
             // Open the modal after the table: popups belong to the window they are opened from.
             open_end_dialog_ = true;
+#ifndef _WIN32
+            force_end_ = false;
+#endif
         }
         ImGui::EndDisabled();
         if (selected_pid_ == 0 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -204,8 +215,8 @@ public:
             ImGui::TableSetupColumn("CPU", ImGuiTableColumnFlags_WidthFixed);
             ImGui::TableSetupColumn("RAM", ImGuiTableColumnFlags_WidthFixed);
             ImGui::TableSetupColumn("Threads", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableSetupColumn("Handles", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn(kHandleColumn, ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn(kPriorityColumn, ImGuiTableColumnFlags_WidthFixed);
             ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthFixed);
             ImGui::TableHeadersRow();
 
@@ -253,13 +264,22 @@ public:
 
     void renderTaskDialogs() {
         if (ImGui::BeginPopupModal("End task", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::Text("End %s (PID %lu)?", selected_name_.c_str(), selected_pid_);
-            ImGui::TextDisabled("Unsaved data in that process will be lost.");
+            if (selected_pid_ == 0) {
+                ImGui::TextUnformatted("The selected process is no longer running.");
+            } else {
+                ImGui::TextUnformatted(std::format("End {} (PID {})?", selected_name_, selected_pid_).c_str());
+            }
+            ImGui::TextDisabled("Unsaved data in that process may be lost.");
+#ifndef _WIN32
+            ImGui::Checkbox("Force quit (SIGKILL)", &force_end_);
+#endif
             ImGui::Spacing();
+            ImGui::BeginDisabled(selected_pid_ == 0);
             if (ImGui::Button("End task", ImVec2(120.0f, 0.0f))) {
                 endSelectedTask();
                 ImGui::CloseCurrentPopup();
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
                 ImGui::CloseCurrentPopup();
@@ -268,9 +288,13 @@ public:
         }
 
         if (ImGui::BeginPopupModal("Create task", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+#ifdef _WIN32
             ImGui::TextUnformatted("Command line:");
+#else
+            ImGui::TextUnformatted("Command line (/bin/sh):");
+#endif
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24.0f);
-            ImGui::InputTextWithHint("##new-task-command", "notepad.exe or cmd /c dir", task_command_,
+            ImGui::InputTextWithHint("##new-task-command", kTaskExample, task_command_,
                                      sizeof(task_command_));
             ImGui::Spacing();
             ImGui::BeginDisabled(task_command_[0] == '\0');
@@ -312,20 +336,25 @@ private:
                               ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
             selected_pid_ = process.pid;
             selected_name_ = process.name;
+            selected_creation_ = process.creation;
         }
         ImGui::PopID();
 
         ImGui::TableSetColumnIndex(1);
-        ImGui::Text("%lu", process.ppid);
+        ImGui::TextUnformatted(std::to_string(process.ppid).c_str());
     }
 
     // The shell icon is only available once the executable path is known (protected processes have none).
     void drawIcon(const ProcessInfo& process) {
+#ifdef _WIN32
         if (const ImTextureID icon = icons_.get(process.path)) {
             const float icon_size = ImGui::GetFontSize();
             ImGui::Image(icon, ImVec2(icon_size, icon_size));
             ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
         }
+#else
+        (void)process;
+#endif
     }
 
     // `totals` is set for a group row in the tree view: the columns then show the sum over the whole branch.
@@ -334,7 +363,7 @@ private:
         ImGui::TextUnformatted(process.user.empty() ? "-" : process.user.c_str());
 
         ImGui::TableSetColumnIndex(4);
-        ImGui::Text("%lu", process.session);
+        ImGui::TextUnformatted(std::to_string(process.session).c_str());
 
         ImGui::TableSetColumnIndex(5);
         const bool has_cpu = totals != nullptr ? totals->has_cpu_percent : process.has_cpu_percent;
@@ -357,20 +386,27 @@ private:
         ImGui::TableSetColumnIndex(7);
         ImGui::Text("%zu", threads);
 
-        const std::size_t handles = totals != nullptr ? totals->handles : static_cast<std::size_t>(process.handles);
+        const auto handles = totals != nullptr ? totals->handles : process.handles;
         ImGui::TableSetColumnIndex(8);
-        ImGui::Text("%zu", handles);
+        ImGui::TextUnformatted(handles ? std::to_string(*handles).c_str() : "-");
 
         ImGui::TableSetColumnIndex(9);
-        ImGui::TextUnformatted(priorityName(process.priority));
+        ImGui::TextUnformatted(priorityName(process.priority).c_str());
 
         ImGui::TableSetColumnIndex(10);
         if (process.path.empty()) {
             ImGui::TextUnformatted("-");
         } else {
             ImGui::PushID(static_cast<int>(process.pid));
+#ifdef _WIN32
             if (ImGui::SmallButton("Open")) revealInExplorer(process.path);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show the executable in Explorer");
+#else
+            if (ImGui::SmallButton("Open")) {
+                status_ = LinuxProcesses::openFolder(process.path, children_);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open the executable's folder");
+#endif
             ImGui::PopID();
             ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
             ImGui::TextUnformatted(process.path.c_str());
@@ -398,7 +434,7 @@ private:
 
     // Keeps the ancestors of every match visible, so a filtered tree still shows where a process belongs.
     void keepAncestors(std::vector<char>& visible) const {
-        std::unordered_map<DWORD, std::size_t> index_by_pid;
+        std::unordered_map<ProcessId, std::size_t> index_by_pid;
         index_by_pid.reserve(processes_.size());
         for (std::size_t i = 0; i < processes_.size(); ++i) {
             index_by_pid[processes_[i].pid] = i;
@@ -406,7 +442,7 @@ private:
 
         for (std::size_t i = 0; i < processes_.size(); ++i) {
             if (!visible[i]) continue;
-            DWORD parent = processes_[i].ppid;
+            ProcessId parent = processes_[i].ppid;
             for (int depth = 0; depth < 64; ++depth) {
                 const auto it = index_by_pid.find(parent);
                 if (it == index_by_pid.end() || visible[it->second]) break;
@@ -428,7 +464,7 @@ private:
         Grouping grouping;
         grouping.children.resize(processes_.size());
 
-        std::unordered_map<DWORD, std::size_t> index_by_pid;
+        std::unordered_map<ProcessId, std::size_t> index_by_pid;
         index_by_pid.reserve(processes_.size());
         for (std::size_t i = 0; i < processes_.size(); ++i) {
             if (visible[i]) index_by_pid[processes_[i].pid] = i;
@@ -481,7 +517,9 @@ private:
             total.has_cpu_percent = total.has_cpu_percent || child_total.has_cpu_percent;
             total.working_set += child_total.working_set;
             total.threads += child_total.threads;
-            total.handles += child_total.handles;
+            if (child_total.handles) {
+                total.handles = total.handles.value_or(0) + *child_total.handles;
+            }
             total.processes += child_total.processes;
         }
         return total;
@@ -534,7 +572,7 @@ private:
             ImGui::SameLine();
             ImGui::TextDisabled("(%zu)", grouping.totals[index].processes);
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("CPU, RAM, threads and handles are summed over this branch");
+                ImGui::SetTooltip("CPU, RAM, threads and %s are summed over this branch when available", kHandleColumn);
             }
         }
 
@@ -554,8 +592,10 @@ private:
     // ----- process actions ------------------------------------------------------------------------------------------
 
     void endSelectedTask() {
+#ifdef _WIN32
         if (selected_pid_ == 0 || selected_pid_ == 4) return;  // Idle and System can not be terminated
 
+        status_.clear();
         SetLastError(ERROR_SUCCESS);
         HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, selected_pid_);
         if (process == nullptr) {
@@ -582,6 +622,11 @@ private:
             return;
         }
 
+#else
+        if (selected_pid_ == 0) return;
+        status_ = LinuxProcesses::terminate(selected_pid_, selected_creation_, force_end_ ? SIGKILL : SIGTERM);
+        if (!status_.empty()) return;
+#endif
         selected_pid_ = 0;
         selected_name_.clear();
         refresh();
@@ -590,6 +635,8 @@ private:
     void startTask() {
         if (task_command_[0] == '\0') return;
 
+        status_.clear();
+#ifdef _WIN32
         std::wstring command = toWide(task_command_);
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -601,6 +648,10 @@ private:
         }
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
+#else
+        status_ = LinuxProcesses::startTask(task_command_, children_);
+        if (!status_.empty()) return;
+#endif
         refresh();
     }
 
@@ -608,49 +659,56 @@ private:
 
     void refresh() {
         processes_.clear();
-        status_.clear();
-
+        snapshot_error_.clear();
+        const auto now = Clock::now();
+#ifdef _WIN32
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE) {
-            status_ = std::format("process snapshot failed (Win32 error {})", GetLastError());
-            lastRefresh_ = Clock::now();
-            return;
+            snapshot_error_ = std::format("process snapshot failed (Win32 error {})", GetLastError());
+        } else {
+            PROCESSENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            if (Process32FirstW(snapshot, &entry) != FALSE) {
+                do {
+                    ProcessInfo process;
+                    process.pid = entry.th32ProcessID;
+                    process.ppid = entry.th32ParentProcessID;
+                    process.threads = entry.cntThreads;
+                    process.name = toUtf8(entry.szExeFile);
+                    ProcessIdToSessionId(process.pid, &process.session);
+                    collectDetails(process);
+                    processes_.push_back(std::move(process));
+                } while (Process32NextW(snapshot, &entry) != FALSE);
+            }
+            CloseHandle(snapshot);
         }
-
-        PROCESSENTRY32W entry{};
-        entry.dwSize = sizeof(entry);
-
-        const auto now = Clock::now();
         const std::size_t processor_count = std::max<std::size_t>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
-        std::unordered_map<DWORD, CpuSample> samples;
-        samples.reserve(previous_.size() + 64);
-
-        // Process32FirstW fills the first entry, so the loop starts with do/while: otherwise the first process
-        // (usually [System Process]) would be skipped.
-        if (Process32FirstW(snapshot, &entry) != FALSE) {
-            do {
-                ProcessInfo process;
-                process.pid = entry.th32ProcessID;
-                process.ppid = entry.th32ParentProcessID;
-                process.threads = entry.cntThreads;
-                process.name = toUtf8(entry.szExeFile);
-                ProcessIdToSessionId(process.pid, &process.session);
-
-                collectDetails(process, now, processor_count);
-
-                samples.emplace(process.pid, CpuSample{process.creation, process.cpu_time, now});
-                processes_.push_back(std::move(process));
-            } while (Process32NextW(snapshot, &entry) != FALSE);
+#else
+        LinuxProcesses::collect(processes_, snapshot_error_);
+        const std::size_t processor_count = std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
+#endif
+        std::unordered_map<ProcessId, CpuSample> samples;
+        samples.reserve(processes_.size());
+        for (auto& process : processes_) {
+            if (process.creation == 0) continue;
+            if (const auto it = previous_.find(process.pid);
+                it != previous_.end() && it->second.creation == process.creation) {
+                const double wall = std::chrono::duration<double>(now - it->second.wall).count();
+                if (wall > 0.0 && process.cpu_time >= it->second.cpu_time) {
+                    const double cpu_seconds = static_cast<double>(process.cpu_time - it->second.cpu_time) / 1.0e7;
+                    process.cpu_percent = cpu_seconds / (wall * static_cast<double>(processor_count)) * 100.0;
+                    process.has_cpu_percent = true;
+                }
+            }
+            samples.emplace(process.pid, CpuSample{process.creation, process.cpu_time, now});
         }
-
-        CloseHandle(snapshot);
 
         // Drop the selection when the process is gone.
         if (selected_pid_ != 0) {
             const bool still_running = std::any_of(processes_.begin(), processes_.end(),
-                                                   [this](const ProcessInfo& process) {
-                                                       return process.pid == selected_pid_;
-                                                   });
+                [this](const ProcessInfo& process) {
+                    return process.pid == selected_pid_ && process.creation == selected_creation_;
+                });
             if (!still_running) {
                 selected_pid_ = 0;
                 selected_name_.clear();
@@ -712,11 +770,18 @@ private:
     }
 
     // Case-insensitive text comparison, matching what the table shows.
-    static int compareText(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()); }
+    static int compareText(const std::string& a, const std::string& b) {
+#ifdef _WIN32
+        return _stricmp(a.c_str(), b.c_str());
+#else
+        return strcasecmp(a.c_str(), b.c_str());
+#endif
+    }
 
     // Table sizes are relative to the font, which follows the monitor DPI.
     static float em(float value) { return ImGui::GetFontSize() * value; }
 
+#ifdef _WIN32
     static std::wstring toWide(const std::string& utf8) {
         const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
         if (size <= 1) return {};
@@ -869,7 +934,7 @@ private:
 
     // Fills everything that needs a process handle. OpenProcess fails for protected processes, and individual queries
     // may fail as well; in both cases the corresponding fields simply stay empty.
-    void collectDetails(ProcessInfo& process, Clock::time_point now, std::size_t processor_count) {
+    void collectDetails(ProcessInfo& process) {
         HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.pid);
         if (handle == nullptr) return;
 
@@ -880,17 +945,6 @@ private:
             process.creation = fileTimeToUint64(creation);
             process.cpu_time = fileTimeToUint64(kernel) + fileTimeToUint64(user);
 
-            // CPU share = CPU time consumed since the previous refresh, divided by the wall time and the number of
-            // logical processors, i.e. 100% means "all cores busy".
-            if (const auto it = previous_.find(process.pid);
-                it != previous_.end() && it->second.creation == process.creation) {
-                const double wall = std::chrono::duration<double>(now - it->second.wall).count();
-                if (wall > 0.0 && process.cpu_time >= it->second.cpu_time) {
-                    const double cpu_seconds = static_cast<double>(process.cpu_time - it->second.cpu_time) / 1.0e7;
-                    process.cpu_percent = cpu_seconds / (wall * static_cast<double>(processor_count)) * 100.0;
-                    process.has_cpu_percent = true;
-                }
-            }
         }
 
         PROCESS_MEMORY_COUNTERS_EX counters{};
@@ -921,26 +975,33 @@ private:
         process.pagefile_bytes = counters.PagefileUsage;
     }
 
+#endif
+
     // Tooltip with the fields that do not fit into the table columns.
     static void showDetails(const ProcessInfo& process) {
         ImGui::BeginTooltip();
-        ImGui::Text("PID %lu, PPID %lu", process.pid, process.ppid);
+        ImGui::TextUnformatted(std::format("PID {}, PPID {}", process.pid, process.ppid).c_str());
         ImGui::Separator();
         ImGui::TextUnformatted(std::format("Name:        {}", process.name).c_str());
         ImGui::TextUnformatted(std::format("Path:        {}", process.path.empty() ? "-" : process.path).c_str());
         ImGui::TextUnformatted(std::format("User:        {}", process.user.empty() ? "-" : process.user).c_str());
         ImGui::TextUnformatted(std::format("Session:     {}", process.session).c_str());
-        ImGui::TextUnformatted(std::format("Priority:    {}", priorityName(process.priority)).c_str());
+        ImGui::TextUnformatted(std::format("{}: {}", kPriorityColumn, priorityName(process.priority)).c_str());
         ImGui::TextUnformatted(std::format("Started:     {}", formatStartTime(process.creation)).c_str());
         ImGui::TextUnformatted(std::format("CPU time:    {}", formatCpuTime(process.cpu_time)).c_str());
         ImGui::TextUnformatted(std::format("Working set: {}", formatBytes(process.working_set)).c_str());
+#ifdef _WIN32
         ImGui::TextUnformatted(std::format("Private:     {}", formatBytes(process.private_bytes)).c_str());
         ImGui::TextUnformatted(std::format("Pagefile:    {}", formatBytes(process.pagefile_bytes)).c_str());
+#else
+        ImGui::TextUnformatted(std::format("Swap:        {}", formatBytes(process.pagefile_bytes)).c_str());
+#endif
         ImGui::TextUnformatted(std::format("Threads:     {}", process.threads).c_str());
-        ImGui::TextUnformatted(std::format("Handles:     {}", process.handles).c_str());
+        ImGui::TextUnformatted(std::format("{}: {}", kHandleColumn, process.handles ? std::to_string(*process.handles) : "-").c_str());
         ImGui::EndTooltip();
     }
 
+#ifdef _WIN32
     // Full image path; QueryFullProcessImageNameW reports a too small buffer via ERROR_INSUFFICIENT_BUFFER.
     static std::wstring imagePath(HANDLE process) {
         std::wstring path(MAX_PATH, L'\0');
@@ -1025,7 +1086,7 @@ private:
         }
     }
 
-    static const char* priorityName(DWORD priority) {
+    static std::string priorityName(DWORD priority) {
         switch (priority) {
             case IDLE_PRIORITY_CLASS:
                 return "Idle";
@@ -1043,6 +1104,11 @@ private:
                 return "-";
         }
     }
+
+#else
+    static int priorityRank(int nice) { return -nice; }
+    static std::string priorityName(int nice) { return std::format("{}", nice); }
+#endif
 
     static std::string formatBytes(std::size_t bytes) {
         static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
@@ -1062,6 +1128,7 @@ private:
     }
 
     static std::string formatStartTime(std::uint64_t creation) {
+#ifdef _WIN32
         FILETIME file_time{};
         file_time.dwLowDateTime = static_cast<DWORD>(creation & 0xFFFFFFFFu);
         file_time.dwHighDateTime = static_cast<DWORD>(creation >> 32);
@@ -1072,8 +1139,12 @@ private:
         if (SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) == FALSE) return "-";
         return std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour,
                            local.wMinute, local.wSecond);
+#else
+        return LinuxProcesses::formatStartTime(creation);
+#endif
     }
 
+#ifdef _WIN32
     // Toolhelp32 returns UTF-16 names, while ImGui (and the rest of the UI) expects UTF-8.
     static std::string toUtf8(const wchar_t* text) {
         if (text == nullptr) return {};
@@ -1090,45 +1161,33 @@ private:
 
     static std::string toUtf8(const std::wstring& text) { return toUtf8(text.c_str()); }
 
+#endif
+
     std::vector<ProcessInfo> processes_{};
-    std::string status_{};  // non-empty only when the last refresh failed
+    std::string status_;
+    std::string snapshot_error_;
+    std::unordered_map<ProcessId, CpuSample> previous_{};
+#ifdef _WIN32
     ProcessIconCache icons_{};
-    std::unordered_map<DWORD, CpuSample> previous_{};
     std::unordered_map<std::string, std::string> user_cache_{};  // SID -> "DOMAIN\User"
-    unsigned int refresh_count_ = 0;
-    bool resort_needed_ = false;
     bool integrity_checked_ = false;
     bool low_integrity_ = false;
+#else
+    std::vector<LinuxProcesses::Child> children_;
+    bool force_end_ = false;
+#endif
+    unsigned int refresh_count_ = 0;
+    bool resort_needed_ = false;
     bool group_by_ppid_ = false;
     int sort_column_ = 0;
     bool sort_ascending_ = true;
     char search_[128] = {};
     char task_command_[512] = {};
-    DWORD selected_pid_ = 0;
+    ProcessId selected_pid_ = 0;
+    std::uint64_t selected_creation_ = 0;
     std::string selected_name_;
     bool open_end_dialog_ = false;
     bool open_new_task_dialog_ = false;
     bool autoRefresh_ = false;
     Clock::time_point lastRefresh_ = Clock::now();
 };
-
-#else  // not _WIN32
-
-#include "imgui.h"
-
-// Temporary placeholder: process enumeration, icons and task actions are Win32-only for now. The tab stays visible on
-// Linux so the window layout does not change, but it only explains that the feature is missing.
-class ProcessTab {
-public:
-    void render() {
-        ImGui::Spacing();
-        ImGui::TextWrapped("Process management is not supported on Linux yet.");
-        ImGui::Spacing();
-        ImGui::TextDisabled("This tab is a placeholder for now; the Hardware tab works on Linux.");
-    }
-
-    void releaseIcons() {}
-};
-
-#endif  // _WIN32
-

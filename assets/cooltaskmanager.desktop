@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cool Task Manager
+Exec=CoolTaskManager
+Icon=cooltaskmanager
+StartupWMClass=cooltaskmanager
+Terminal=false
+Categories=System;Monitor;

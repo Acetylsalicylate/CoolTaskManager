@@ -9,6 +9,8 @@ class MainWindow {
 public:
     MainWindow() = default;
 
+    void pollTasks() { processTab.pollTasks(); }
+
     void render() {
         // Nothing sensible can be laid out in a zero-sized window (minimized or just restored): skip the frame.
         const ImVec2 display_size = ImGui::GetIO().DisplaySize;

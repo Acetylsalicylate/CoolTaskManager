@@ -55,8 +55,47 @@ if(WIN32)
         CoolTaskManager.rc
     )
 else()
-    # On Linux there is no resource file and no GUI subsystem: the binary is started from a terminal or a .desktop file.
+    include(GNUInstallDirs)
+    find_package(Fontconfig REQUIRED)
+    find_package(PNG REQUIRED)
+
+    set(icon_file "${CMAKE_CURRENT_SOURCE_DIR}/assets/cooltaskmanager.png")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${icon_file}")
+    file(READ "${icon_file}" icon_bytes HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," icon_bytes "${icon_bytes}")
+    file(CONFIGURE OUTPUT generated/LinuxIcon.h CONTENT
+        "inline constexpr unsigned char kLinuxIcon[] = {@icon_bytes@};\n" @ONLY)
+
     add_executable(CoolTaskManager main.cpp)
+    target_include_directories(CoolTaskManager PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(CoolTaskManager PRIVATE Fontconfig::Fontconfig PNG::PNG)
+
+    if(GLFW_BUILD_WAYLAND)
+        pkg_get_variable(wayland_protocols wayland-protocols pkgdatadir)
+        set(icon_protocol "${wayland_protocols}/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml")
+        if(EXISTS "${icon_protocol}")
+            set(protocol_header "${CMAKE_CURRENT_BINARY_DIR}/generated/xdg-toplevel-icon-client.h")
+            set(protocol_code "${CMAKE_CURRENT_BINARY_DIR}/generated/xdg-toplevel-icon-code.h")
+            add_custom_command(OUTPUT "${protocol_header}" "${protocol_code}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${icon_protocol}" "${protocol_header}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${icon_protocol}" "${protocol_code}"
+                DEPENDS "${icon_protocol}"
+                VERBATIM)
+            add_custom_target(ctm_wayland_icon_protocol DEPENDS "${protocol_header}" "${protocol_code}")
+            add_dependencies(glfw ctm_wayland_icon_protocol)
+            target_sources(glfw PRIVATE desktop/WaylandIcon.c)
+            target_include_directories(glfw PRIVATE third_party/glfw/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+            target_compile_definitions(CoolTaskManager PRIVATE CTM_WAYLAND_TOPLEVEL_ICON)
+        endif()
+    endif()
+
+    file(RELATIVE_PATH lib_from_bin "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+    set_target_properties(CoolTaskManager PROPERTIES INSTALL_RPATH "\$ORIGIN/${lib_from_bin}")
+    install(TARGETS CoolTaskManager RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES assets/cooltaskmanager.desktop
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES "${icon_file}"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/128x128/apps")
 endif()
 
 if(MSVC)
