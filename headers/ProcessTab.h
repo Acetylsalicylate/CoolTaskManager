@@ -79,24 +79,15 @@ public:
 
         ImGui::SameLine();
         // Periodic refresh on/off. Restarting the period on toggle avoids an immediate second refresh.
-        if (ImGui::Button(autoRefresh_ ? "Auto: ON (1 s)" : "Auto: OFF")) {
-            autoRefresh_ = !autoRefresh_;
+        if (ImGui::Checkbox("Auto refresh (1 s)", &autoRefresh_)) {
             lastRefresh_ = Clock::now();
         }
 
         ImGui::SameLine();
-        if (ImGui::Button(group_by_ppid_ ? "Group: PPID" : "Group: none")) {
-            group_by_ppid_ = !group_by_ppid_;
-        }
+        ImGui::Checkbox("Group by PPID", &group_by_ppid_);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(group_by_ppid_ ? "Parent/child tree; click again to show a flat list"
                                              : "Show processes as a parent/child tree built from PPID");
-        }
-
-        const auto& message = snapshot_error_.empty() ? status_ : snapshot_error_;
-        if (!message.empty()) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", message.c_str());
         }
 
 #ifdef _WIN32
@@ -109,6 +100,7 @@ public:
         }
         if (low_integrity_) {
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "low integrity: Explorer integration is blocked");
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Windows does not let low-integrity processes open folders.\n"
@@ -130,10 +122,9 @@ public:
         const float end_width = ImGui::CalcTextSize("End task").x + style.FramePadding.x * 2.0f;
         const float new_width = ImGui::CalcTextSize("New task").x + style.FramePadding.x * 2.0f;
         const float actions_x = ImGui::GetWindowContentRegionMax().x - (end_width + new_width + style.ItemSpacing.x);
-        if (actions_x > ImGui::GetCursorPosX()) {
+        const float toolbar_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        if (actions_x >= toolbar_end + style.ItemSpacing.x) {
             ImGui::SameLine(actions_x);
-        } else {
-            ImGui::SameLine();
         }
 
         ImGui::BeginDisabled(selected_pid_ == 0);
@@ -168,8 +159,15 @@ public:
             refresh();
         }
 
+        const auto& message = snapshot_error_.empty() ? status_ : snapshot_error_;
+        if (!message.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.60f, 0.58f, 1.0f));
+            ImGui::TextWrapped("%s", message.c_str());
+            ImGui::PopStyleColor();
+        }
+
         // Search row: matches the executable name (case-insensitive substring) and PID/PPID (digit substring).
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22.0f);
+        ImGui::SetNextItemWidth(std::min(ImGui::GetFontSize() * 22.0f, ImGui::GetContentRegionAvail().x * 0.55f));
         ImGui::InputTextWithHint("##process-search", "Search by name, PID or PPID", search_, sizeof(search_));
         if (search_[0] != '\0') {
             ImGui::SameLine();
@@ -192,6 +190,7 @@ public:
         ImGui::SameLine();
         const std::string count_label = filtering ? std::format("{} of {} processes", matched, processes_.size())
                                                   : std::format("{} processes", processes_.size());
+        ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%s", count_label.c_str());
 
         ImGui::Spacing();
@@ -199,7 +198,8 @@ public:
         float table_height = ImGui::GetContentRegionAvail().y;
         if (table_height < 50.0f) table_height = 50.0f;
 
-        const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+        const ImGuiTableFlags flags = ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV |
+                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                                       ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable;
 
         if (ImGui::BeginTable("ProcessTable", 11, flags, ImVec2(0.0f, table_height))) {

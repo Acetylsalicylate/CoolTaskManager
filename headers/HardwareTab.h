@@ -208,12 +208,8 @@ inline void plotFixed(const char* id, const History& history, float height, floa
         ImGui::TextDisabled("collecting...");
         return;
     }
-    // The default dark theme draws a grey line on a blue frame background, which is hard to read.
-    ImGui::PushStyleColor(ImGuiCol_PlotLines, ImVec4(0.45f, 0.80f, 1.00f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.07f, 0.08f, 0.10f, 1.0f));
     ImGui::PlotLines(id, history.data(), history.count(), 0, overlay, 0.0f, max_value,
                      ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), height));
-    ImGui::PopStyleColor(2);
 }
 
 // Scale from the data, for values without a natural maximum (temperatures, network rates).
@@ -222,11 +218,8 @@ inline void plotAuto(const char* id, const History& history, float height, const
         ImGui::TextDisabled("collecting...");
         return;
     }
-    ImGui::PushStyleColor(ImGuiCol_PlotLines, ImVec4(0.45f, 0.80f, 1.00f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.07f, 0.08f, 0.10f, 1.0f));
     ImGui::PlotLines(id, history.data(), history.count(), 0, overlay, FLT_MAX, FLT_MAX,
                      ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), height));
-    ImGui::PopStyleColor(2);
 }
 
 }  // namespace hardware_ui
@@ -278,15 +271,21 @@ public:
 
         if (new_sample) updateHistories(shown_live_);
 
-        const float pane_height = std::max(0.0f, ImGui::GetContentRegionAvail().y);
-        ImGui::BeginChild("HardwareNav", ImVec2(hardware_ui::em(18.0f), pane_height), true);
-        renderNavigation(*static_info);
+        const ImVec2 available = ImGui::GetContentRegionAvail();
+        const float pane_height = std::max(0.0f, available.y);
+        const float nav_width = std::max(1.0f, std::min(hardware_ui::em(18.0f), available.x * 0.36f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        if (ImGui::BeginChild("HardwareNav", ImVec2(nav_width, pane_height), ImGuiChildFlags_Border)) {
+            renderNavigation(*static_info);
+        }
         ImGui::EndChild();
+        ImGui::PopStyleColor();
 
         ImGui::SameLine();
 
-        ImGui::BeginChild("HardwareDetails", ImVec2(0.0f, pane_height), false);
-        renderDetails(*static_info, shown_live_);
+        if (ImGui::BeginChild("HardwareDetails", ImVec2(0.0f, pane_height), ImGuiChildFlags_AlwaysUseWindowPadding)) {
+            renderDetails(*static_info, shown_live_);
+        }
         ImGui::EndChild();
     }
 
@@ -324,12 +323,14 @@ private:
         }
 
         ImGui::SameLine();
-        if (ImGui::Button(autoRefresh_ ? "Auto: ON (1 s)" : "Auto: OFF")) {
-            autoRefresh_ = !autoRefresh_;
+        bool auto_refresh = autoRefresh_;
+        if (ImGui::Checkbox("Auto refresh (1 s)", &auto_refresh)) {
+            autoRefresh_ = auto_refresh;
             cv_.notify_all();
         }
 
         ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
         if (sampling_.load(std::memory_order_relaxed)) {
             ImGui::TextDisabled("sampling...");
         } else if (const double age = secondsSinceLastSample(); age >= 0.0) {
@@ -637,6 +638,10 @@ private:
         const bool selected = selection_.page == page && selection_.index == index;
         if (ImGui::Selectable(label.c_str(), selected)) {
             selection_ = Selection{page, index};
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) &&
+            ImGui::CalcTextSize(label.c_str()).x > ImGui::GetContentRegionAvail().x) {
+            ImGui::SetTooltip("%s", label.c_str());
         }
     }
 

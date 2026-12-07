@@ -26,10 +26,12 @@ public:
 
         if (ImGui::BeginTabBar("MainTabs")) {
             if (ImGui::BeginTabItem("Processes")) {
+                ImGui::Spacing();
                 processTab.render();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Hardware")) {
+                ImGui::Spacing();
                 hardwareTab.render();
                 ImGui::EndTabItem();
             }

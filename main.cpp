@@ -69,6 +69,73 @@ float detectUiScale() {
     return x_scale > 1.0f ? std::min(x_scale, 3.0f) : 1.0f;
 }
 
+void applyUiStyle(float ui_scale) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::StyleColorsDark(&style);
+    style.WindowPadding = ImVec2(12.0f, 12.0f);
+    style.FramePadding = ImVec2(8.0f, 5.0f);
+    style.ItemSpacing = ImVec2(8.0f, 6.0f);
+    style.CellPadding = ImVec2(6.0f, 2.0f);
+    style.SeparatorTextPadding = ImVec2(0.0f, 5.0f);
+    style.SeparatorTextBorderSize = 1.0f;
+    style.FrameRounding = 4.0f;
+    style.PopupRounding = 6.0f;
+    style.ChildRounding = 6.0f;
+    style.TabRounding = 5.0f;
+    style.ScrollbarSize = 12.0f;
+
+    const ImVec4 background(0.07f, 0.09f, 0.13f, 1.0f);
+    const ImVec4 surface(0.10f, 0.13f, 0.18f, 1.0f);
+    const ImVec4 border(0.17f, 0.21f, 0.28f, 1.0f);
+    const ImVec4 control(0.16f, 0.20f, 0.27f, 1.0f);
+    const ImVec4 hover(0.20f, 0.28f, 0.39f, 1.0f);
+    const ImVec4 selected(0.19f, 0.33f, 0.50f, 1.0f);
+    const ImVec4 pressed(0.22f, 0.39f, 0.60f, 1.0f);
+    const ImVec4 accent(0.48f, 0.73f, 1.0f, 1.0f);
+
+    ImVec4* colors = style.Colors;
+    colors[ImGuiCol_Text] = ImVec4(0.91f, 0.94f, 0.98f, 1.0f);
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.64f, 0.70f, 0.78f, 1.0f);
+    colors[ImGuiCol_WindowBg] = background;
+    colors[ImGuiCol_PopupBg] = surface;
+    colors[ImGuiCol_Border] = border;
+    colors[ImGuiCol_FrameBg] = surface;
+    colors[ImGuiCol_FrameBgHovered] = control;
+    colors[ImGuiCol_FrameBgActive] = hover;
+    colors[ImGuiCol_TitleBg] = surface;
+    colors[ImGuiCol_TitleBgActive] = control;
+    colors[ImGuiCol_ScrollbarBg] = background;
+    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.36f, 0.46f, 1.0f);
+    colors[ImGuiCol_ScrollbarGrabHovered] = selected;
+    colors[ImGuiCol_ScrollbarGrabActive] = pressed;
+    colors[ImGuiCol_CheckMark] = accent;
+    colors[ImGuiCol_Button] = control;
+    colors[ImGuiCol_ButtonHovered] = hover;
+    colors[ImGuiCol_ButtonActive] = pressed;
+    colors[ImGuiCol_Header] = selected;
+    colors[ImGuiCol_HeaderHovered] = hover;
+    colors[ImGuiCol_HeaderActive] = pressed;
+    colors[ImGuiCol_Separator] = border;
+    colors[ImGuiCol_SeparatorHovered] = accent;
+    colors[ImGuiCol_SeparatorActive] = accent;
+    colors[ImGuiCol_Tab] = surface;
+    colors[ImGuiCol_TabHovered] = hover;
+    colors[ImGuiCol_TabActive] = selected;
+    colors[ImGuiCol_TabUnfocused] = surface;
+    colors[ImGuiCol_TabUnfocusedActive] = selected;
+    colors[ImGuiCol_PlotLines] = accent;
+    colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.72f, 0.87f, 1.0f, 1.0f);
+    colors[ImGuiCol_PlotHistogram] = selected;
+    colors[ImGuiCol_TableHeaderBg] = control;
+    colors[ImGuiCol_TableBorderStrong] = border;
+    colors[ImGuiCol_TableBorderLight] = surface;
+    colors[ImGuiCol_TableRowBgAlt] = surface;
+    colors[ImGuiCol_TextSelectedBg] = selected;
+    colors[ImGuiCol_NavHighlight] = accent;
+
+    style.ScaleAllSizes(ui_scale);
+}
+
 #ifndef _WIN32
 void setLinuxWindowIcon(GLFWwindow* window) {
     const int platform = glfwGetPlatform();
@@ -223,8 +290,7 @@ int runApplication() {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;  // fixed full-window layout: nothing to persist in imgui.ini
 
-    ImGui::StyleColorsDark();
-    ImGui::GetStyle().ScaleAllSizes(ui_scale);
+    applyUiStyle(ui_scale);
     loadFont(ui_scale);
 
     if (!ImGui_ImplGlfw_InitForOpenGL(window, true)) {
@@ -274,7 +340,8 @@ int runApplication() {
         int display_h = 0;
         glfwGetFramebufferSize(window, &display_w, &display_h);
         glViewport(0, 0, display_w, display_h);
-        glClearColor(0.12f, 0.12f, 0.12f, 1.0f);
+        const ImVec4& background = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+        glClearColor(background.x, background.y, background.z, background.w);
         glClear(GL_COLOR_BUFFER_BIT);
 
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
